@@ -1,0 +1,110 @@
+name: Inventory and Tests
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    name: Generate Inventory
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check committed inventory against the source of record
+        run: npm run inventory:check
+
+      - name: Detect inventory script
+        id: inventory_script
+        shell: bash
+        run: |
+          INVENTORY_COMMAND="$(node -e "const pkg=require('./package.json'); const scripts=(pkg && pkg.scripts) || {}; process.stdout.write(scripts['inventory:generate'] || scripts.inventory || '');")"
+          echo "command=$INVENTORY_COMMAND" >> "$GITHUB_OUTPUT"
+
+      - name: Run inventory script
+        if: ${{ steps.inventory_script.outputs.command != '' }}
+        run: ${{ steps.inventory_script.outputs.command }}
+
+      - name: Enforce committed inventory outputs
+        if: ${{ steps.inventory_script.outputs.command != '' }}
+        shell: bash
+        run: |
+          if ! git diff --quiet; then
+            echo "Inventory generation produced tracked file changes."
+            echo "Commit the generated inventory updates, then re-run CI."
+            git status --short
+            git diff --name-only
+            exit 1
+          fi
+
+      - name: Create repository inventory snapshot artifact
+        shell: bash
+        run: |
+          {
+            echo "Repository inventory generated on $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo
+            find . \
+              -path './.git' -prune -o \
+              -path './node_modules' -prune -o \
+              -type f -print
+          } | sed 's|^./||' | sort > "$RUNNER_TEMP/repository-inventory.txt"
+
+      - name: Upload repository inventory artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: repository-inventory
+          path: ${{ runner.temp }}/repository-inventory.txt
+          if-no-files-found: error
+
+  tests:
+    name: Enforce Tests
+    runs-on: ubuntu-latest
+    needs: inventory
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: mcp_test
+          POSTGRES_USER: mcp_test
+          POSTGRES_PASSWORD: mcp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mcp_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run test suite (including disposable Postgres integration tests)
+        env:
+          MCP_AGENT_TEST_DATABASE_URL: postgres://mcp_test:mcp_test@127.0.0.1:5432/mcp_test
+        run: npm test

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Version-controlled pre-push check. Enable with: npm run hooks:install
+# Blocks a normal push when the required local checks fail.
+set -e
+
+echo "pre-push: npm run inventory:check"
+npm run inventory:check
+
+echo "pre-push: npm test"
+npm test
