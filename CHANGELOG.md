@@ -34,6 +34,10 @@ Added on top of the inherited skeleton architecture:
   `npm run hooks:install`.
 - Tests for the adapter, tool registrations, authorization gates, redaction,
   and inventory determinism/coverage.
+- Fix (documented deviation from the skeleton source commit): the legacy
+  config-table migration copy now coalesces NULL `updated_at` values to
+  `NOW()`, preventing a NOT NULL violation surfaced by the opt-in Postgres
+  integration test when legacy rows lack timestamps.
 
 Inherited unchanged from the skeleton (see the skeleton repository for its
 own changelog): dual stdio/HTTP transports, multi-provider OAuth2
