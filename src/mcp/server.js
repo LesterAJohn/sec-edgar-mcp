@@ -237,9 +237,56 @@ const TOOL_CATALOG = [
     category: "read-only",
     risk: "low",
     description:
-      "Return documented EDGAR bulk-data archive URLs (companyfacts.zip, submissions.zip) without downloading them.",
+      "Return documented EDGAR bulk-data archive URLs (companyfacts.zip, submissions.zip) and point to the dedicated out-of-band download helper tools.",
     requiresAuthorizationKey: false,
     parameters: []
+  },
+  {
+    name: "edgar_bulk_companyfacts_download",
+    category: "read-only-metadata / mutating-local-download",
+    risk: "high",
+    description:
+      "Out-of-band helper for GET www.sec.gov /Archives/edgar/daily-index/xbrl/companyfacts.zip (multi-gigabyte nightly archive). mode=metadata (default) returns resumable download metadata via HEAD; mode=download (admin-gated, LOCAL-DISK WRITE side effect) streams into SEC_EDGAR_BULK_DOWNLOAD_DIR. Never returns archive bytes through MCP.",
+    requiresAuthorizationKey: true,
+    parameters: [
+      { name: "mode", type: "enum: metadata|download", required: false, notes: "default metadata (read-only HEAD)" },
+      { name: "targetFilename", type: "string", required: false, notes: "Plain .zip file name, no path separators; default companyfacts.zip" },
+      { name: "overwrite", type: "boolean", required: false, notes: "default false; existing files are never silently replaced" },
+      { name: "authorizationKey", type: "string", required: false, notes: "Required for mode=download under key-based authorization" }
+    ]
+  },
+  {
+    name: "edgar_bulk_submissions_download",
+    category: "read-only-metadata / mutating-local-download",
+    risk: "high",
+    description:
+      "Out-of-band helper for GET www.sec.gov /Archives/edgar/daily-index/bulkdata/submissions.zip (multi-gigabyte nightly archive). mode=metadata (default) returns resumable download metadata via HEAD; mode=download (admin-gated, LOCAL-DISK WRITE side effect) streams into SEC_EDGAR_BULK_DOWNLOAD_DIR. Never returns archive bytes through MCP.",
+    requiresAuthorizationKey: true,
+    parameters: [
+      { name: "mode", type: "enum: metadata|download", required: false, notes: "default metadata (read-only HEAD)" },
+      { name: "targetFilename", type: "string", required: false, notes: "Plain .zip file name, no path separators; default submissions.zip" },
+      { name: "overwrite", type: "boolean", required: false, notes: "default false; existing files are never silently replaced" },
+      { name: "authorizationKey", type: "string", required: false, notes: "Required for mode=download under key-based authorization" }
+    ]
+  },
+  {
+    name: "edgar_full_text_search",
+    category: "read-only",
+    risk: "low",
+    description:
+      "GET efts.sec.gov /LATEST/search-index: EDGAR full-text search across filing documents (2001+), the JSON backend of https://www.sec.gov/edgar/search/. Response shape is corroborated but not officially documented (efts-public-interface provenance); returned verbatim.",
+    requiresAuthorizationKey: false,
+    parameters: [
+      { name: "q", type: "string", required: true, notes: "Search text; wrap exact phrases in double quotes" },
+      { name: "forms", type: "string|string[]", required: false, notes: "EDGAR form types, e.g. 10-K or [\"10-K\",\"8-K\"]" },
+      { name: "ciks", type: "string|number|array", required: false, notes: "Zero-padded to 10 digits automatically" },
+      { name: "startdt", type: "string", required: false, notes: "yyyy-mm-dd" },
+      { name: "enddt", type: "string", required: false, notes: "yyyy-mm-dd" },
+      { name: "dateRange", type: "enum: custom|30d|1y|5y|10y", required: false, notes: "custom requires startdt+enddt; prefer explicit dates" },
+      { name: "from", type: "integer", required: false, notes: "0-9900 pagination offset; fixed page size 100" },
+      { name: "sort", type: "enum: asc|desc", required: false, notes: "By filing date (uncertain)" },
+      { name: "entityName", type: "string", required: false, notes: "Filer name filter (uncertain)" }
+    ]
   },
   {
     name: "edgar_user_agent_set",
@@ -280,7 +327,7 @@ const TOOL_CATALOG = [
     category: "read-only",
     risk: "medium",
     description:
-      "Generic read-only (GET/HEAD) SEC EDGAR HTTP call restricted to the data.sec.gov / www.sec.gov allow-list. Mutating methods are rejected: the upstream API is public and read-only.",
+      "Generic read-only (GET/HEAD) SEC EDGAR HTTP call restricted to the data.sec.gov / www.sec.gov / efts.sec.gov allow-list. Mutating methods are rejected: the upstream API is public and read-only.",
     requiresAuthorizationKey: false,
     parameters: [
       {
@@ -291,9 +338,9 @@ const TOOL_CATALOG = [
       },
       {
         name: "host",
-        type: "enum: data|www",
+        type: "enum: data|www|efts",
         required: false,
-        notes: "default data (data.sec.gov)"
+        notes: "default data (data.sec.gov); efts = efts.sec.gov full-text search"
       },
       {
         name: "path",
@@ -729,8 +776,19 @@ function inferIntentSignals({
       normalizedPath.includes("company_tickers"),
     wantsBulk:
       normalizedOperation === "bulk" ||
+      normalizedOperation === "bulk_download" ||
       normalizedIntent.includes("bulk") ||
-      normalizedIntent.includes("zip"),
+      normalizedIntent.includes("zip") ||
+      normalizedIntent.includes("archive") ||
+      normalizedPath.includes("/archives/edgar/daily-index/"),
+    wantsFullTextSearch:
+      normalizedOperation === "full_text_search" ||
+      normalizedIntent.includes("full-text") ||
+      normalizedIntent.includes("full text") ||
+      normalizedIntent.includes("search filings") ||
+      normalizedIntent.includes("keyword") ||
+      normalizedIntent.includes("phrase") ||
+      normalizedPath.includes("search-index"),
     wantsUserAgent:
       normalizedOperation === "user_agent" ||
       normalizedIntent.includes("user-agent") ||
@@ -814,7 +872,23 @@ function suggestToolSequence({ intent, method, path, operationType }) {
   } else if (signals.wantsBulk) {
     sequence.push({
       tool: "edgar_bulk_data_info",
-      reason: "Bulk archives are not downloadable via MCP; retrieve the documented URLs instead."
+      reason: "Review documented bulk-archive URLs, download-dir configuration and fair-access guidance first."
+    });
+    sequence.push({
+      tool: "edgar_bulk_companyfacts_download",
+      reason:
+        "Use mode=metadata for resumable out-of-band download metadata; mode=download (admin-gated) streams companyfacts.zip to SEC_EDGAR_BULK_DOWNLOAD_DIR. Multi-gigabyte payloads are never returned through MCP."
+    });
+    sequence.push({
+      tool: "edgar_bulk_submissions_download",
+      reason:
+        "Same out-of-band helper for submissions.zip (metadata by default; admin-gated local download mode)."
+    });
+  } else if (signals.wantsFullTextSearch) {
+    sequence.push({
+      tool: "edgar_full_text_search",
+      reason:
+        "Use the dedicated efts.sec.gov full-text search tool for phrase queries across filing documents (2001+), with forms/ciks/date filters and from-offset pagination."
     });
   } else if (method || path) {
     sequence.push({
@@ -1193,7 +1267,9 @@ export function createMcpServer({
             "company_facts",
             "xbrl_frames",
             "lookup_cik",
+            "full_text_search",
             "bulk",
+            "bulk_download",
             "user_agent",
             "scoped"
           ])
@@ -1250,6 +1326,8 @@ export function createMcpServer({
                 ? "For edgar_user_agent_set/delete and other mutating MCP tools, ensure the token grants mcp:write or mcp:admin."
                 : "For edgar_user_agent_set/delete and other mutating MCP tools, provide authorizationKey if MCP_ADMIN_AUTH_KEY is configured.",
               "For tenant-aware workflows, always supply tenantId and exactly one of userId or accountId to service_scope_info.",
+              "Bulk archives are multi-gigabyte: edgar_bulk_*_download mode=download writes to local disk (admin authorization + SEC_EDGAR_BULK_DOWNLOAD_DIR required; check free disk space); prefer mode=metadata for out-of-band resumable downloads.",
+              "edgar_full_text_search covers filing documents from 2001 onward; its efts.sec.gov response shape is corroborated but not officially documented (see service_list_endpoints provenance).",
               "Use service_list_endpoints to reduce path/schema mistakes and check operation provenance."
             ]
           }
@@ -1276,6 +1354,30 @@ export function createMcpServer({
                 tag: "<xbrl-tag>",
                 unit: "USD",
                 period: "CY2024Q1I"
+              }
+            },
+            fullTextSearch: {
+              tool: "edgar_full_text_search",
+              arguments: {
+                q: "\"<exact-phrase>\"",
+                forms: "10-K",
+                startdt: "<yyyy-mm-dd>",
+                enddt: "<yyyy-mm-dd>",
+                from: 0
+              }
+            },
+            bulkMetadata: {
+              tool: "edgar_bulk_companyfacts_download",
+              arguments: {
+                mode: "metadata"
+              }
+            },
+            bulkDownload: {
+              tool: "edgar_bulk_submissions_download",
+              arguments: {
+                mode: "download",
+                overwrite: false,
+                authorizationKey: "<admin-key-if-required>"
               }
             },
             genericRead: {
@@ -1542,13 +1644,115 @@ export function createMcpServer({
     "edgar_bulk_data_info",
     {
       description:
-        "Return documented EDGAR bulk-data archive URLs (companyfacts.zip, submissions.zip) without downloading them. Bulk downloads stay out-of-band; the exclusion is recorded as PENDING USER APPROVAL in the coverage report.",
+        "Return documented EDGAR bulk-data archive URLs (companyfacts.zip, submissions.zip) and point to the dedicated out-of-band download helper tools (edgar_bulk_companyfacts_download, edgar_bulk_submissions_download). Archive bytes are never returned through MCP responses.",
       inputSchema: z.object({})
     },
     withErrorHandling(async () => ({
       ok: true,
       status: 200,
       data: serviceClient.getBulkDataInfo()
+    }))
+  );
+
+  const registerBulkArchiveDownloadTool = (toolName, archive, archivePath, defaultFilename) => {
+    server.registerTool(
+      toolName,
+      {
+        description:
+          `Out-of-band download helper for the nightly multi-gigabyte bulk archive GET www.sec.gov ${archivePath}. ` +
+          "mode=metadata (default, read-only) performs a HEAD request and returns resumable download metadata (URL, Content-Length, ETag, Last-Modified, Accept-Ranges) plus a curl resume example. " +
+          "mode=download has a LOCAL-DISK WRITE side effect: it requires admin authorization and streams the archive into the operator-configured SEC_EDGAR_BULK_DOWNLOAD_DIR " +
+          `(default file name ${defaultFilename}; path-traversal-safe plain .zip names only; existing files are not replaced without overwrite=true). ` +
+          "The multi-GB payload is NEVER returned through the MCP response. Ensure tens of GB of free disk space before download mode; downloads are single-attempt — resume interrupted transfers out-of-band using the metadata.",
+        inputSchema: z.object({
+          mode: z.enum(["metadata", "download"]).optional(),
+          targetFilename: z
+            .string()
+            .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.zip$/)
+            .optional(),
+          overwrite: z.boolean().optional(),
+          authorizationKey: z.string().min(1).optional()
+        })
+      },
+      withErrorHandling(async ({ mode, targetFilename, overwrite, authorizationKey }) => {
+        if ((mode ?? "metadata") === "download") {
+          assertAuthorized(authorizationKey);
+          return {
+            ok: true,
+            status: 200,
+            data: await serviceClient.downloadBulkArchive({
+              archive,
+              targetFilename,
+              overwrite,
+              userAgent: await resolveDeclaredUserAgent()
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          data: await serviceClient.getBulkArchiveMetadata({
+            archive,
+            userAgent: await resolveDeclaredUserAgent()
+          })
+        };
+      })
+    );
+  };
+
+  registerBulkArchiveDownloadTool(
+    "edgar_bulk_companyfacts_download",
+    "companyfacts",
+    "/Archives/edgar/daily-index/xbrl/companyfacts.zip",
+    "companyfacts.zip"
+  );
+  registerBulkArchiveDownloadTool(
+    "edgar_bulk_submissions_download",
+    "submissions",
+    "/Archives/edgar/daily-index/bulkdata/submissions.zip",
+    "submissions.zip"
+  );
+
+  server.registerTool(
+    "edgar_full_text_search",
+    {
+      description:
+        "EDGAR full-text search (GET efts.sec.gov /LATEST/search-index), the JSON backend of https://www.sec.gov/edgar/search/: phrase queries across filing documents (2001+) with form-type, CIK, date and entity filters. " +
+        "Fixed page size of 100 hits; paginate with from (0-9900, upstream ~10,000-hit ceiling — split date ranges to collect more). " +
+        "Response is Elasticsearch-shaped (hits.total, hits.hits[]._source) and returned verbatim; the shape is corroborated from the search UI and third-party references but not officially documented — treat undocumented fields as uncertain (efts-public-interface provenance).",
+      inputSchema: z.object({
+        q: z.string().min(1).max(256),
+        forms: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
+        ciks: z
+          .union([
+            z.string().min(1),
+            z.number().int().positive(),
+            z.array(z.union([z.string().min(1), z.number().int().positive()])).min(1)
+          ])
+          .optional(),
+        startdt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        enddt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        dateRange: z.enum(["custom", "30d", "1y", "5y", "10y"]).optional(),
+        from: z.number().int().min(0).max(9900).optional(),
+        sort: z.enum(["asc", "desc"]).optional(),
+        entityName: z.string().min(1).max(200).optional()
+      })
+    },
+    withErrorHandling(async ({ q, forms, ciks, startdt, enddt, dateRange, from, sort, entityName }) => ({
+      ok: true,
+      status: 200,
+      data: await serviceClient.fullTextSearch({
+        q,
+        forms,
+        ciks,
+        startdt,
+        enddt,
+        dateRange,
+        from,
+        sort,
+        entityName,
+        userAgent: await resolveDeclaredUserAgent()
+      })
     }))
   );
 
@@ -1642,10 +1846,10 @@ export function createMcpServer({
     "service_api_request",
     {
       description:
-        "Generic read-only SEC EDGAR HTTP call (GET/HEAD) restricted to the data.sec.gov / www.sec.gov allow-list. Mutating methods are rejected: the upstream API is public and read-only.",
+        "Generic read-only SEC EDGAR HTTP call (GET/HEAD) restricted to the data.sec.gov / www.sec.gov / efts.sec.gov allow-list. Mutating methods are rejected: the upstream API is public and read-only.",
       inputSchema: z.object({
         method: z.string().min(1),
-        host: z.enum(["data", "www"]).optional(),
+        host: z.enum(["data", "www", "efts"]).optional(),
         path: z.string().min(1),
         query: z
           .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))

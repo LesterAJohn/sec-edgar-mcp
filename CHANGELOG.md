@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.2.0 — Full EDGAR coverage: full-text search + user-approved bulk-archive download helpers
+
+Both previously `PENDING USER APPROVAL` coverage items were explicitly
+approved by the user on 2026-12-02 and are now implemented. Required
+callable coverage is **10/10 (100%) with zero pending exclusions**.
+
+- **Out-of-band bulk-archive download helper tools** (user-approved):
+  `edgar_bulk_companyfacts_download` and `edgar_bulk_submissions_download`
+  for `GET /Archives/edgar/daily-index/xbrl/companyfacts.zip` and
+  `GET /Archives/edgar/daily-index/bulkdata/submissions.zip`.
+  `mode=metadata` (default, read-only) returns resumable download metadata
+  via HEAD (URL, `Content-Length`, `ETag`, `Last-Modified`,
+  `Accept-Ranges`, `curl -C -` resume example). `mode=download` is
+  admin-gated (classification: read-only upstream with an explicit
+  **local-disk write side effect**) and streams the archive into the
+  operator-configured `SEC_EDGAR_BULK_DOWNLOAD_DIR` with path-traversal-safe
+  file names, overwrite protection, SHA-256 digests, optional
+  `SEC_EDGAR_BULK_MAX_DOWNLOAD_BYTES` enforcement, and partial-file cleanup.
+  Multi-gigabyte payloads are never streamed through MCP responses.
+  `edgar_bulk_data_info` now points to the new tools.
+- **EDGAR full-text search tool** `edgar_full_text_search`
+  (`GET efts.sec.gov/LATEST/search-index`, the JSON backend of the official
+  search UI) with validated `q`/`forms`/`ciks`/`startdt`/`enddt`/
+  `dateRange`/`from`/`sort`/`entityName` parameters, fixed-page-size
+  pagination guidance, and the same fair-access User-Agent/throttle/retry
+  handling. `efts.sec.gov` joins the host allow-list (including for
+  `service_api_request` via `host=efts`). Inventoried with explicit
+  `efts-public-interface` provenance: a polite live probe on 2026-12-02 was
+  blocked by SEC's automated-tool 403 edge page, so the response shape is
+  corroborated from the search UI behavior and third-party references only
+  and is marked uncertain; upstream JSON is returned verbatim.
+- New environment variables: `SEC_EDGAR_FTS_BASE_URL`,
+  `SEC_EDGAR_BULK_DOWNLOAD_DIR`, `SEC_EDGAR_BULK_MAX_DOWNLOAD_BYTES`.
+- Discovery updates: `service_list_endpoints` provenance, new
+  `service_query_suggestion` operation types (`full_text_search`,
+  `bulk_download`), examples, and safety checks.
+- Tests: mocked-upstream coverage for full-text search validation/URL
+  construction, bulk HEAD metadata, streamed downloads with digest/overwrite/
+  traversal/byte-cap behavior, metadata-vs-download authorization gating,
+  and updated inventory assertions (zero exclusions).
+
 ## 0.1.0 — Initial release
 
 Service-specific MCP server for the SEC EDGAR data APIs, generated in

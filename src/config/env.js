@@ -187,6 +187,18 @@ export const env = {
     userAgentConfigKey: required("SEC_EDGAR_USER_AGENT_CONFIG_KEY", "edgar.userAgent"),
     dataBaseUrl: required("SEC_EDGAR_DATA_BASE_URL", "https://data.sec.gov"),
     wwwBaseUrl: required("SEC_EDGAR_WWW_BASE_URL", "https://www.sec.gov"),
+    // EDGAR full-text search backend (public interface behind
+    // https://www.sec.gov/edgar/search/). Outside the local docs snapshot;
+    // see src/services/secEdgarOperations.js for provenance notes.
+    ftsBaseUrl: required("SEC_EDGAR_FTS_BASE_URL", "https://efts.sec.gov"),
+    // Operator-configured destination directory for out-of-band bulk-archive
+    // downloads (companyfacts.zip / submissions.zip). Empty disables the
+    // download mode of the edgar_bulk_*_download tools; metadata mode keeps
+    // working. The directory must exist and have tens of GB of free space.
+    bulkDownloadDir: String(process.env.SEC_EDGAR_BULK_DOWNLOAD_DIR ?? "").trim(),
+    // Optional hard cap (bytes) refused before/while writing bulk archives to
+    // local disk. Unset means no explicit cap (disk space still applies).
+    bulkMaxDownloadBytes: optionalPositiveInteger("SEC_EDGAR_BULK_MAX_DOWNLOAD_BYTES"),
     timeoutMs: positiveNumber("SEC_EDGAR_TIMEOUT_MS", "15000"),
     maxRequestsPerSecond: positiveInteger("SEC_EDGAR_MAX_REQUESTS_PER_SECOND", "5"),
     maxRetries: positiveNumber("SEC_EDGAR_MAX_RETRIES", "2"),

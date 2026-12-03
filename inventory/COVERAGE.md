@@ -5,14 +5,14 @@ Do not edit by hand; regenerate and commit. `npm run inventory:check` fails CI o
 
 - Service: SEC EDGAR data APIs
 - API version: data.sec.gov (unversioned, LATEST as of 2026-12-02)
-- Documented operations: 9
-- Implemented with dedicated MCP tools: 7
-- Excluded (PENDING USER APPROVAL): 2
-- Required callable coverage: 7/7 (100% of required callable operations)
+- Documented operations: 10
+- Implemented with dedicated MCP tools: 10
+- Excluded (PENDING USER APPROVAL): 0
+- Required callable coverage: 10/10 (100% of required callable operations)
 
 ## Provenance
 
-No official OpenAPI specification is published for the EDGAR data APIs. This inventory was reviewed manually. https://www.sec.gov/edgar/sec-api-documentation blocks automated retrieval; entries marked sec-api-documentation were transcribed from the documented endpoint set and carry explicit uncertainty.
+No official OpenAPI specification is published for the EDGAR data APIs. This inventory was reviewed manually. https://www.sec.gov/edgar/sec-api-documentation blocks automated retrieval; entries marked sec-api-documentation were transcribed from the documented endpoint set and carry explicit uncertainty. The fullTextSearch entry (efts.sec.gov) is marked efts-public-interface: it is the JSON backend of the official EDGAR full-text search UI, outside the local documentation snapshot; a polite live probe on 2026-12-02 was blocked by SEC's automated-tool 403 edge page, so its request/response shape is corroborated from the search UI behavior and third-party references only and remains explicitly uncertain.
 
 Local snapshots: API-DOCS.md, docs/data-sec-api-home.html
 
@@ -20,8 +20,9 @@ Local snapshots: API-DOCS.md, docs/data-sec-api-home.html
 
 | Operation | Method | Host | Path | Tool | Classification | Status | Provenance |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| downloadCompanyFactsBulk | GET | www.sec.gov | `/Archives/edgar/daily-index/xbrl/companyfacts.zip` | — | read-only | **EXCLUDED — PENDING USER APPROVAL** | sec-api-documentation |
-| downloadSubmissionsBulk | GET | www.sec.gov | `/Archives/edgar/daily-index/bulkdata/submissions.zip` | — | read-only | **EXCLUDED — PENDING USER APPROVAL** | sec-api-documentation |
+| downloadCompanyFactsBulk | GET | www.sec.gov | `/Archives/edgar/daily-index/xbrl/companyfacts.zip` | `edgar_bulk_companyfacts_download` | read-only upstream; local-disk write side effect (download mode) | implemented | sec-api-documentation |
+| downloadSubmissionsBulk | GET | www.sec.gov | `/Archives/edgar/daily-index/bulkdata/submissions.zip` | `edgar_bulk_submissions_download` | read-only upstream; local-disk write side effect (download mode) | implemented | sec-api-documentation |
+| fullTextSearch | GET | efts.sec.gov | `/LATEST/search-index` | `edgar_full_text_search` | read-only | implemented | efts-public-interface |
 | getCompanyConcept | GET | data.sec.gov | `/api/xbrl/companyconcept/CIK{cik}/{taxonomy}/{tag}.json` | `edgar_company_concept` | read-only | implemented | sec-api-documentation |
 | getCompanyFacts | GET | data.sec.gov | `/api/xbrl/companyfacts/CIK{cik}.json` | `edgar_company_facts` | read-only | implemented | sec-api-documentation |
 | getCompanySubmissions | GET | data.sec.gov | `/submissions/CIK{cik}.json` | `edgar_company_submissions` | read-only | implemented | sec-api-documentation |
@@ -32,19 +33,18 @@ Local snapshots: API-DOCS.md, docs/data-sec-api-home.html
 
 ## Exclusions requiring user approval
 
-- **downloadCompanyFactsBulk** (`GET /Archives/edgar/daily-index/xbrl/companyfacts.zip`): Nightly bulk ZIP of all companyfacts API JSON documents (multi-gigabyte). PENDING USER APPROVAL: not implemented as a callable MCP tool because the payload cannot be returned safely through an MCP response. edgar_bulk_data_info reports the documented download URL instead.
-- **downloadSubmissionsBulk** (`GET /Archives/edgar/daily-index/bulkdata/submissions.zip`): Nightly bulk ZIP of all submissions API JSON documents (multi-gigabyte). PENDING USER APPROVAL: not implemented as a callable MCP tool because the payload cannot be returned safely through an MCP response. edgar_bulk_data_info reports the documented download URL instead.
+None.
 
 ## Supporting tools (do not replace dedicated endpoint coverage)
 
 | Tool | Kind | Backed by |
 | --- | --- | --- |
-| `edgar_bulk_data_info` | informational | — |
+| `edgar_bulk_data_info` | informational | downloadCompanyFactsBulk, downloadSubmissionsBulk (points to the dedicated download helper tools) |
 | `edgar_lookup_cik` | convenience | getCompanyTickers |
 | `edgar_user_agent_delete` | service-credential | — |
 | `edgar_user_agent_get` | service-credential | — |
 | `edgar_user_agent_set` | service-credential | — |
-| `service_api_request` | generic-read-only | all data.sec.gov / www.sec.gov GET endpoints |
+| `service_api_request` | generic-read-only | all data.sec.gov / www.sec.gov / efts.sec.gov GET endpoints |
 | `service_connection_info` | diagnostic | — |
 | `service_health_check` | diagnostic | — |
 | `service_list_endpoints` | discovery | — |
@@ -53,8 +53,9 @@ Local snapshots: API-DOCS.md, docs/data-sec-api-home.html
 
 ## Test mapping
 
-- downloadCompanyFactsBulk: tests/server.integration.test.js
-- downloadSubmissionsBulk: tests/server.integration.test.js
+- downloadCompanyFactsBulk: tests/server.integration.test.js, tests/sec-edgar-client.test.js
+- downloadSubmissionsBulk: tests/server.integration.test.js, tests/sec-edgar-client.test.js
+- fullTextSearch: tests/server.integration.test.js, tests/sec-edgar-client.test.js
 - getCompanyConcept: tests/server.integration.test.js, tests/sec-edgar-client.test.js
 - getCompanyFacts: tests/server.integration.test.js, tests/sec-edgar-client.test.js
 - getCompanySubmissions: tests/server.integration.test.js, tests/sec-edgar-client.test.js

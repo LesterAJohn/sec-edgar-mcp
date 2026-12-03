@@ -278,3 +278,237 @@ test("healthCheck probes the data.sec.gov landing page", async () => {
   assert.equal(health.reachable, true);
   assert.equal(health.status, 200);
 });
+
+// --- EDGAR full-text search (efts.sec.gov) ---
+
+test("fullTextSearch builds the efts search-index URL with validated filters", async () => {
+  const requests = [];
+  const client = createClient(async (url, options) => {
+    requests.push({ url: new URL(String(url)), options });
+    return jsonResponse({ hits: { total: { value: 1, relation: "eq" }, hits: [] } });
+  });
+
+  const result = await client.fullTextSearch({
+    q: '"material weakness"',
+    forms: ["10-k", "8-K"],
+    ciks: 320193,
+    startdt: "2024-01-01",
+    enddt: "2024-12-31",
+    from: 100,
+    sort: "desc",
+    entityName: "Apple"
+  });
+
+  const { url, options } = requests[0];
+  assert.equal(url.host, "efts.sec.gov");
+  assert.equal(url.pathname, "/LATEST/search-index");
+  assert.equal(url.searchParams.get("q"), '"material weakness"');
+  assert.equal(url.searchParams.get("forms"), "10-K,8-K");
+  assert.equal(url.searchParams.get("ciks"), "0000320193");
+  assert.equal(url.searchParams.get("startdt"), "2024-01-01");
+  assert.equal(url.searchParams.get("enddt"), "2024-12-31");
+  assert.equal(url.searchParams.get("from"), "100");
+  assert.equal(url.searchParams.get("sort"), "desc");
+  assert.equal(url.searchParams.get("entityName"), "Apple");
+  assert.equal(options.headers["User-Agent"], UA);
+  assert.equal(options.method, "GET");
+  assert.equal(result.data.hits.total.value, 1);
+});
+
+test("fullTextSearch rejects malformed parameters before any upstream call", async () => {
+  let called = 0;
+  const client = createClient(async () => {
+    called += 1;
+    return jsonResponse({});
+  });
+
+  await assert.rejects(client.fullTextSearch({}), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "x".repeat(257) }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", startdt: "2024/01/01" }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", forms: ["bad form!"] }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", from: 10000 }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", from: -1 }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", sort: "newest" }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", dateRange: "custom" }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", dateRange: "2years" }), { status: 400 });
+  await assert.rejects(client.fullTextSearch({ q: "ok", ciks: "not-a-cik" }), { status: 400 });
+  assert.equal(called, 0, "validation failures must not reach the upstream");
+});
+
+test("fullTextSearch requires a declared User-Agent like every upstream call", async () => {
+  const client = createClient(async () => jsonResponse({}), { userAgent: "" });
+  await assert.rejects(client.fullTextSearch({ q: "ok" }), { status: 400 });
+});
+
+test("efts is part of the host allow-list for generic requests", async () => {
+  const urls = [];
+  const client = createClient(async (url) => {
+    urls.push(String(url));
+    return jsonResponse({});
+  });
+  await client.request({ host: "efts", path: "/LATEST/search-index", query: { q: "ok" } });
+  assert.ok(urls[0].startsWith("https://efts.sec.gov/LATEST/search-index"));
+});
+
+// --- Bulk archive out-of-band download helpers ---
+
+function headResponse(headers = {}) {
+  return {
+    ok: true,
+    status: 200,
+    headers: {
+      get(name) {
+        const map = {
+          "content-type": "application/zip",
+          "content-length": "12884901888",
+          "last-modified": "Wed, 02 Dec 2026 06:00:00 GMT",
+          etag: '"abc123"',
+          "accept-ranges": "bytes",
+          ...headers
+        };
+        return map[String(name).toLowerCase()] ?? null;
+      }
+    },
+    async text() {
+      return "";
+    }
+  };
+}
+
+function zipResponse(chunks, { status = 200, contentLength } = {}) {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {
+      get(name) {
+        const map = {
+          "content-type": "application/zip",
+          "content-length": String(contentLength ?? total),
+          "last-modified": "Wed, 02 Dec 2026 06:00:00 GMT",
+          etag: '"zip-etag"',
+          "accept-ranges": "bytes"
+        };
+        return map[String(name).toLowerCase()] ?? null;
+      }
+    },
+    body: chunks,
+    async text() {
+      return "";
+    }
+  };
+}
+
+test("getBulkArchiveMetadata returns resumable HEAD metadata without fetching the payload", async () => {
+  const requests = [];
+  const client = createClient(async (url, options) => {
+    requests.push({ url: String(url), options });
+    return headResponse();
+  });
+
+  const metadata = await client.getBulkArchiveMetadata({ archive: "companyfacts" });
+  assert.equal(requests[0].url, "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip");
+  assert.equal(requests[0].options.method, "HEAD");
+  assert.equal(metadata.url, "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip");
+  assert.equal(metadata.contentLength, "12884901888");
+  assert.equal(metadata.etag, '"abc123"');
+  assert.equal(metadata.lastModified, "Wed, 02 Dec 2026 06:00:00 GMT");
+  assert.equal(metadata.acceptRanges, "bytes");
+  assert.match(metadata.resumableDownloadExample, /curl -C -/);
+  assert.match(metadata.diskSpaceWarning, /disk space/i);
+
+  const submissions = await client.getBulkArchiveMetadata({ archive: "submissions" });
+  assert.equal(submissions.url, "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip");
+
+  await assert.rejects(client.getBulkArchiveMetadata({ archive: "everything" }), { status: 400 });
+});
+
+test("downloadBulkArchive streams to the configured directory and reports a digest", async (t) => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const pathMod = await import("node:path");
+  const { createHash } = await import("node:crypto");
+
+  const dir = await fs.mkdtemp(pathMod.join(os.tmpdir(), "edgar-bulk-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const chunks = [Buffer.from("PK-archive-part-1-"), Buffer.from("part-2")];
+  const client = createClient(async () => zipResponse(chunks), { bulkDownloadDir: dir });
+
+  const result = await client.downloadBulkArchive({ archive: "submissions" });
+  assert.equal(result.path, pathMod.join(dir, "submissions.zip"));
+  assert.equal(result.bytesWritten, Buffer.concat(chunks).length);
+  assert.equal(result.sha256, createHash("sha256").update(Buffer.concat(chunks)).digest("hex"));
+  assert.equal(result.sideEffect, "local-disk-write");
+  assert.equal(String(await fs.readFile(result.path)), "PK-archive-part-1-part-2");
+
+  // Existing files are never silently replaced.
+  await assert.rejects(client.downloadBulkArchive({ archive: "submissions" }), { status: 409 });
+  const overwritten = await client.downloadBulkArchive({ archive: "submissions", overwrite: true });
+  assert.equal(overwritten.bytesWritten, result.bytesWritten);
+});
+
+test("downloadBulkArchive is path-traversal-safe and requires an operator-configured directory", async (t) => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const pathMod = await import("node:path");
+
+  const disabled = createClient(async () => zipResponse([Buffer.from("x")]));
+  await assert.rejects(disabled.downloadBulkArchive({ archive: "companyfacts" }), { status: 400 });
+
+  const dir = await fs.mkdtemp(pathMod.join(os.tmpdir(), "edgar-bulk-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const client = createClient(async () => zipResponse([Buffer.from("x")]), { bulkDownloadDir: dir });
+
+  for (const targetFilename of ["../escape.zip", "nested/escape.zip", "..\\escape.zip", "no-extension", ".hidden.zip", "a..b.zip"]) {
+    await assert.rejects(
+      client.downloadBulkArchive({ archive: "companyfacts", targetFilename }),
+      { status: 400 },
+      `expected rejection for ${targetFilename}`
+    );
+  }
+
+  const missingDir = createClient(async () => zipResponse([Buffer.from("x")]), {
+    bulkDownloadDir: pathMod.join(dir, "does-not-exist")
+  });
+  await assert.rejects(missingDir.downloadBulkArchive({ archive: "companyfacts" }), { status: 400 });
+});
+
+test("downloadBulkArchive enforces the configured byte cap before and during streaming", async (t) => {
+  const fs = await import("node:fs/promises");
+  const os = await import("node:os");
+  const pathMod = await import("node:path");
+
+  const dir = await fs.mkdtemp(pathMod.join(os.tmpdir(), "edgar-bulk-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  // Declared Content-Length exceeds the cap: refused before writing.
+  const declared = createClient(
+    async () => zipResponse([Buffer.from("tiny")], { contentLength: 10_000 }),
+    { bulkDownloadDir: dir, bulkMaxDownloadBytes: 100 }
+  );
+  await assert.rejects(declared.downloadBulkArchive({ archive: "companyfacts" }), { status: 413 });
+
+  // Stream exceeds the cap mid-flight: aborted and partial file removed.
+  const sneaky = createClient(
+    async () => zipResponse([Buffer.alloc(80), Buffer.alloc(80)], { contentLength: 50 }),
+    { bulkDownloadDir: dir, bulkMaxDownloadBytes: 100 }
+  );
+  await assert.rejects(sneaky.downloadBulkArchive({ archive: "companyfacts" }), { status: 413 });
+  const leftovers = (await fs.readdir(dir)).filter((name) => name.includes("companyfacts"));
+  assert.deepEqual(leftovers, [], "partial downloads must be cleaned up");
+});
+
+test("getBulkDataInfo references the dedicated download helper tools", () => {
+  const client = createClient(async () => jsonResponse({}));
+  const bulk = client.getBulkDataInfo();
+  assert.equal(bulk.archives.length, 2);
+  assert.deepEqual(
+    bulk.archives.map((archive) => archive.tool).sort(),
+    ["edgar_bulk_companyfacts_download", "edgar_bulk_submissions_download"]
+  );
+  assert.equal(bulk.downloadDirConfigured, false);
+  assert.match(bulk.note, /mode=metadata/);
+  assert.match(bulk.note, /mode=download/);
+  assert.ok(!bulk.note.includes("PENDING USER APPROVAL"));
+});

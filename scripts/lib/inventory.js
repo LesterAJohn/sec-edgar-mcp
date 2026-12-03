@@ -21,7 +21,12 @@ export function buildInventory() {
     .map((operation) => ({
       operationId: operation.operationId,
       method: operation.method,
-      host: operation.host === "data" ? "data.sec.gov" : "www.sec.gov",
+      host:
+        operation.host === "data"
+          ? "data.sec.gov"
+          : operation.host === "efts"
+            ? "efts.sec.gov"
+            : "www.sec.gov",
       path: operation.path,
       toolName: operation.toolName,
       classification: operation.classification,
@@ -46,12 +51,18 @@ export function buildInventory() {
       note:
         "No official OpenAPI specification is published for the EDGAR data APIs. " +
         "This inventory was reviewed manually. https://www.sec.gov/edgar/sec-api-documentation blocks automated retrieval; " +
-        "entries marked sec-api-documentation were transcribed from the documented endpoint set and carry explicit uncertainty.",
+        "entries marked sec-api-documentation were transcribed from the documented endpoint set and carry explicit uncertainty. " +
+        "The fullTextSearch entry (efts.sec.gov) is marked efts-public-interface: it is the JSON backend of the official " +
+        "EDGAR full-text search UI, outside the local documentation snapshot; a polite live probe on 2026-12-02 was blocked " +
+        "by SEC's automated-tool 403 edge page, so its request/response shape is corroborated from the search UI behavior " +
+        "and third-party references only and remains explicitly uncertain.",
       localSnapshots: ["API-DOCS.md", "docs/data-sec-api-home.html"],
       authoritativeUrls: [
         "https://www.sec.gov/edgar/sec-api-documentation",
         "https://data.sec.gov/",
-        "https://www.sec.gov/developer"
+        "https://www.sec.gov/developer",
+        "https://www.sec.gov/edgar/search/",
+        "https://efts.sec.gov/LATEST/search-index"
       ]
     },
     totals: {

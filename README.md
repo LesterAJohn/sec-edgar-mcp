@@ -13,7 +13,7 @@ Built from the [skeleton-mcp](https://github.com/LesterAJohn/skeleton-mcp) refer
 - **Durable automation:** pg-boss task dispatch, cron/one-shot schedules, revocable capability grants, and a dedicated supervised worker.
 - **Reuse without a hidden framework:** small npm workspace contracts plus visible application bootstrap, adapters, tools, and deployment examples.
 
-- **SEC EDGAR coverage:** dedicated read-only tools for every documented callable EDGAR data API operation (submissions, XBRL company concepts, company facts, frames, and the company-ticker reference files), plus discovery, CIK lookup, and fair-access User-Agent management. See [SEC EDGAR API coverage and inventory](#sec-edgar-api-coverage-and-inventory).
+- **SEC EDGAR coverage:** dedicated read-only tools for every documented callable EDGAR data API operation (submissions, XBRL company concepts, company facts, frames, and the company-ticker reference files), full-text search over filing documents (efts.sec.gov), out-of-band bulk-archive download helpers, plus discovery, CIK lookup, and fair-access User-Agent management. See [SEC EDGAR API coverage and inventory](#sec-edgar-api-coverage-and-inventory).
 
 > The upstream EDGAR data APIs are public, read-only, and unauthenticated, but the SEC fair-access policy requires a declared `User-Agent` with contact information and caps automated traffic at 10 requests/second. This server enforces both. The supplied infrastructure settings still require hardening before production use.
 
@@ -518,7 +518,8 @@ Treat the key as a secret. Do not commit it, put it in goals or memory, or share
 | Fetch all facts for a company | `edgar_lookup_cik` -> `edgar_company_facts` | Response can be large; prefer `edgar_company_concept` for a single series. |
 | Compare one concept across companies | `edgar_xbrl_frames` | Period format `CY####`, `CY####Q#`, or `CY####Q#I`. |
 | Execute a generic documented GET endpoint | `service_connection_info` -> `service_list_endpoints` -> `service_api_request` (`GET`) | Mutating methods are rejected; upstream is read-only. |
-| Locate bulk archives | `edgar_bulk_data_info` | Returns documented ZIP URLs only; downloads stay out-of-band (PENDING USER APPROVAL exclusion). |
+| Search filing documents by phrase | `edgar_full_text_search` | efts.sec.gov backend of the official search UI; 2001+ documents; fixed page size 100, `from` <= 9900. |
+| Locate / download bulk archives | `edgar_bulk_data_info` -> `edgar_bulk_companyfacts_download` / `edgar_bulk_submissions_download` | `mode=metadata` (default) returns resumable out-of-band metadata; `mode=download` is admin-gated and writes to `SEC_EDGAR_BULK_DOWNLOAD_DIR` (multi-GB; never through MCP responses). |
 | Inspect tenant/principal scope metadata | `service_connection_info` -> `service_scope_info` | Use scope details for tenant/user or tenant/account-aware workflows. |
 
 ### service_connection_info
@@ -753,18 +754,78 @@ Treat the key as a secret. Do not commit it, put it in goals or memory, or share
 }
 ```
 
+### edgar_full_text_search
+
+- Category: read-only
+- Risk: low
+- Use when: you need to find filings whose *documents* contain a phrase (`GET efts.sec.gov/LATEST/search-index` — the JSON backend of the official [EDGAR full-text search UI](https://www.sec.gov/edgar/search/)), with form-type/CIK/date/entity filters
+- Do not use when: you already know the CIK and need structured data; use `edgar_company_submissions` / the XBRL tools instead
+- Required permissions/prerequisites: declared fair-access User-Agent (same as all upstream calls); no admin authorization
+- Provenance/uncertainty: **outside the local documentation snapshot and not an officially documented SEC API.** A polite live probe (single low-volume GET with a compliant declared User-Agent) on 2026-12-02 was blocked by SEC's automated-tool `403` edge page from the build environment, so the response shape could not be live-verified here; parameters and the Elasticsearch-shaped response (`hits.total.{value,relation}`, `hits.hits[]._id` as `{accession}:{filename}`, `hits.hits[]._source` with `adsh`/`ciks`/`display_names`/`form`/`root_forms`/`file_type`/`file_date`/`period_ending`, …) are corroborated from the search UI's network behavior and third-party references only. The tool returns upstream JSON verbatim; treat undocumented fields as uncertain. Recorded as `efts-public-interface` provenance in [inventory/COVERAGE.md](inventory/COVERAGE.md).
+- Parameters:
+	- `q` (required string, max 256 chars; wrap exact phrases in double quotes)
+	- `forms` (optional string or array, e.g. `"10-K"` or `["10-K","8-K"]`; validated/uppercased, comma-joined)
+	- `ciks` (optional string/number/array; zero-padded to 10 digits)
+	- `startdt` / `enddt` (optional `yyyy-mm-dd`; malformed dates are silently ignored upstream, so they are schema-validated here)
+	- `dateRange` (optional enum `custom|30d|1y|5y|10y`; `custom` requires both dates; presets are uncertain — prefer explicit dates)
+	- `from` (optional integer 0-9900; fixed page size 100; upstream caps total results at ~10,000 — `hits.total.relation="gte"` signals truncation; split date ranges to collect more)
+	- `sort` (optional enum `asc|desc` by filing date; uncertain), `entityName` (optional filer-name filter; uncertain)
+- Notes: full-text coverage starts with filings from 2001; pre-2001 windows can return upstream `5xx`. Fair-access throttle/retry/User-Agent handling is identical to every other upstream call.
+- Common failures: `400` malformed parameters; `403` missing/undeclared User-Agent or SEC automated-tool edge block; `429/503` throttling
+- Follow-up tools: `edgar_company_submissions` (filing history for a hit's CIK), `service_api_request` (fetch an additional documented JSON page)
+- Example:
+
+```json
+{
+	"name": "edgar_full_text_search",
+	"arguments": { "q": "\"<exact-phrase>\"", "forms": "10-K", "startdt": "<yyyy-mm-dd>", "enddt": "<yyyy-mm-dd>", "from": 0 }
+}
+```
+
 ### edgar_bulk_data_info
 
 - Category: read-only (informational; performs no network call)
 - Risk: low
-- Use when: you need the documented bulk archive URLs (`companyfacts.zip`, `submissions.zip`)
-- Notes: bulk ZIP downloads are multi-gigabyte and intentionally **not** implemented as callable MCP operations; this exclusion is recorded as **PENDING USER APPROVAL** in [inventory/COVERAGE.md](inventory/COVERAGE.md). Download out-of-band with a declared User-Agent and within fair-access limits.
+- Use when: you need the documented bulk archive URLs (`companyfacts.zip`, `submissions.zip`), whether a download directory is configured, and which dedicated helper tools to use
+- Notes: bulk ZIP archives are multi-gigabyte and are handled **out-of-band** by `edgar_bulk_companyfacts_download` / `edgar_bulk_submissions_download` (user-approved on 2026-12-02; previously recorded as PENDING USER APPROVAL exclusions). Archive bytes are never returned through MCP responses.
 - Example:
 
 ```json
 {
 	"name": "edgar_bulk_data_info",
 	"arguments": {}
+}
+```
+
+### edgar_bulk_companyfacts_download / edgar_bulk_submissions_download
+
+- Category: **dual-mode** — `mode=metadata` (default) is read-only; `mode=download` is read-only against the upstream but has an explicit **local-disk write side effect**
+- Risk: high (download mode writes multi-gigabyte files to the host filesystem)
+- Use when: you need resumable out-of-band download metadata for a nightly bulk archive (`GET www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip` / `.../bulkdata/submissions.zip`), or an operator-controlled server-side download of one
+- Do not use when: you expect archive contents through the MCP response — the multi-GB payload is **never** streamed through MCP; use the data APIs for per-company JSON instead
+- Required permissions/prerequisites:
+	- `mode=metadata`: declared fair-access User-Agent only
+	- `mode=download`: additionally OAuth `mcp:write`/`mcp:admin` or `authorizationKey` (when `MCP_ADMIN_AUTH_KEY` is configured), **and** an operator-configured `SEC_EDGAR_BULK_DOWNLOAD_DIR` (download mode fails with an actionable `400` until it is set)
+- Environment behavior and safety:
+	- `mode=metadata` performs a `HEAD` request and returns `url`, `contentLength`, `etag`, `lastModified`, `acceptRanges`, a `curl -C -` resume example, and a disk-space warning — suitable for resumable out-of-band downloads
+	- `mode=download` streams into `SEC_EDGAR_BULK_DOWNLOAD_DIR` via a temp file renamed on completion (failed/aborted transfers are cleaned up), computes a SHA-256 digest, and enforces the optional `SEC_EDGAR_BULK_MAX_DOWNLOAD_BYTES` cap both against the declared `Content-Length` and the actual stream
+	- `targetFilename` is path-traversal-safe: plain `.zip` names only (letters/digits/`._-`, no path separators, no `..`), schema- and adapter-validated; existing files are never replaced without `overwrite=true` (`409` otherwise)
+	- **Disk-space warning:** archives are tens of GB (companyfacts ~1.2+ GB compressed and growing; submissions multi-GB; sizes vary nightly — check `mode=metadata` first). Ensure sufficient free space; downloads are single-attempt (no automatic retry) — resume interrupted transfers out-of-band using the metadata
+	- The timeout applies only until response headers arrive; the body transfer is not time-bounded
+- Parameters:
+	- `mode` (optional enum `metadata|download`, default `metadata`)
+	- `targetFilename` (optional validated `.zip` file name; defaults `companyfacts.zip` / `submissions.zip`)
+	- `overwrite` (optional boolean, default `false`)
+	- `authorizationKey` (required for `mode=download` under key-based authorization)
+- Expected response shape: metadata mode as above; download mode returns `path`, `bytesWritten`, `sha256`, `etag`, `lastModified`, `durationMs`, and `sideEffect: "local-disk-write"` — never archive bytes
+- Common failures: `400` download dir unconfigured/invalid or bad file name; `401` missing/invalid key in download mode; `403` missing User-Agent; `409` destination exists without `overwrite`; `413` cap exceeded; `429/503` throttling
+- Prerequisite/follow-up tools: `edgar_bulk_data_info` (archive URLs + config state) before; verify the `sha256`/`bytesWritten` after
+- Example:
+
+```json
+{
+	"name": "edgar_bulk_companyfacts_download",
+	"arguments": { "mode": "download", "overwrite": false, "authorizationKey": "<admin-key-if-required>" }
 }
 ```
 
@@ -830,14 +891,14 @@ Treat the key as a secret. Do not commit it, put it in goals or memory, or share
 - Risk: medium
 - Use when: you need a documented SEC endpoint without a dedicated tool (for example an additional submissions JSON page)
 - Do not use when: a dedicated `edgar_*` tool exists; those provide validated parameters and clearer contracts
-- Required permissions/prerequisites: declared fair-access User-Agent; requests are restricted to the configured `data.sec.gov` / `www.sec.gov` allow-list
+- Required permissions/prerequisites: declared fair-access User-Agent; requests are restricted to the configured `data.sec.gov` / `www.sec.gov` / `efts.sec.gov` allow-list
 - Environment behavior:
 	- `method` is normalized to uppercase; only `GET` and `HEAD` are accepted — mutating methods return `405` because the upstream API is public and read-only
-	- `path` is normalized to leading-slash format; `host` selects `data` (default) or `www`
+	- `path` is normalized to leading-slash format; `host` selects `data` (default), `www`, or `efts`
 	- credential-style headers (`Authorization`, `Cookie`, `X-Api-Key`) are stripped before dispatch
 - Parameters:
 	- `method` (required string, `GET` or `HEAD`)
-	- `host` (optional enum `data|www`, default `data`)
+	- `host` (optional enum `data|www|efts`, default `data`)
 	- `path` (required string)
 	- `query` (optional object: string keys, scalar values)
 	- `headers` (optional object: string keys/values; credential-style headers stripped)
@@ -1130,10 +1191,10 @@ npm run inventory:check      # fail on drift, stale output, invalid/duplicate/mi
 
 Coverage summary:
 
-- 7 documented callable operations, each with a dedicated read-only MCP tool (submissions, company concept, company facts, XBRL frames, and the three company-ticker reference files).
-- 2 documented bulk-archive operations (`companyfacts.zip`, `submissions.zip`) are **excluded from callable tooling, PENDING USER APPROVAL** — multi-gigabyte payloads cannot be returned safely through an MCP response. `edgar_bulk_data_info` reports their documented URLs.
-- Provenance: `https://www.sec.gov/edgar/sec-api-documentation` blocks automated retrieval; entries transcribed from the documented endpoint set carry explicit uncertainty notes, and the local snapshots are [API-DOCS.md](API-DOCS.md) and [docs/data-sec-api-home.html](docs/data-sec-api-home.html). Nothing was invented beyond those sources.
-- Upstream API versioning: the data APIs are unversioned (`LATEST`); environments are production-only (`data.sec.gov` / `www.sec.gov`), selectable via `SEC_EDGAR_DATA_BASE_URL`/`SEC_EDGAR_WWW_BASE_URL` for testing.
+- 10 documented callable operations, each with a dedicated MCP tool — **100% of required callable operations, zero pending exclusions**: submissions, company concept, company facts, XBRL frames, the three company-ticker reference files, EDGAR full-text search (`efts.sec.gov`), and the two bulk archives.
+- The 2 bulk-archive operations (`companyfacts.zip`, `submissions.zip`) were previously excluded PENDING USER APPROVAL; that approval was granted on 2026-12-02 and they are now implemented as out-of-band download helper tools (`edgar_bulk_companyfacts_download`, `edgar_bulk_submissions_download`): read-only upstream, with an explicit admin-gated local-disk write side effect in download mode. Multi-gigabyte payloads are never returned through MCP responses.
+- Provenance: `https://www.sec.gov/edgar/sec-api-documentation` blocks automated retrieval; entries transcribed from the documented endpoint set carry explicit uncertainty notes, and the local snapshots are [API-DOCS.md](API-DOCS.md) and [docs/data-sec-api-home.html](docs/data-sec-api-home.html). The `fullTextSearch` entry carries `efts-public-interface` provenance: it is the JSON backend of the official search UI, outside the local snapshot; a polite live probe on 2026-12-02 was blocked by SEC's automated-tool `403` edge page, so its request/response shape is corroborated from the search UI behavior and third-party references only and remains explicitly uncertain. Nothing was invented beyond those sources.
+- Upstream API versioning: the data APIs are unversioned (`LATEST`); environments are production-only (`data.sec.gov` / `www.sec.gov` / `efts.sec.gov`), selectable via `SEC_EDGAR_DATA_BASE_URL`/`SEC_EDGAR_WWW_BASE_URL`/`SEC_EDGAR_FTS_BASE_URL` for testing.
 
 ### Development Setup And Required Checks
 
@@ -1181,6 +1242,9 @@ SEC EDGAR upstream:
 - SEC_EDGAR_USER_AGENT_CONFIG_KEY (Postgres config key for scoped overrides; default `edgar.userAgent`)
 - SEC_EDGAR_DATA_BASE_URL (default `https://data.sec.gov`)
 - SEC_EDGAR_WWW_BASE_URL (default `https://www.sec.gov`)
+- SEC_EDGAR_FTS_BASE_URL (default `https://efts.sec.gov`; full-text search backend of the official EDGAR search UI — `efts-public-interface` provenance, see the coverage report)
+- SEC_EDGAR_BULK_DOWNLOAD_DIR (default unset; operator-configured local destination directory for bulk-archive `mode=download`. Must exist; download mode is disabled with an actionable `400` until set. **Archives are multi-gigabyte — ensure sufficient free disk space.**)
+- SEC_EDGAR_BULK_MAX_DOWNLOAD_BYTES (default unset = no explicit cap; when set, bulk downloads exceeding this byte count are refused with `413`, checked against both the declared `Content-Length` and the actual stream)
 - SEC_EDGAR_TIMEOUT_MS (default `15000`)
 - SEC_EDGAR_MAX_REQUESTS_PER_SECOND (default `5`; hard-capped at the SEC fair-access limit of 10)
 - SEC_EDGAR_MAX_RETRIES (default `2`; retries apply to 429/502/503/504 and network errors on idempotent GET/HEAD only)
@@ -1845,18 +1909,22 @@ Integration tests in [tests/server.integration.test.js](tests/server.integration
 - Read-only enforcement of `service_api_request` (mutating methods rejected with `405`)
 - Authorization on `edgar_user_agent_set`/`edgar_user_agent_delete`, contact-info validation, and redaction of contact details (including gated `includeSensitive` disclosure)
 - Scoped User-Agent override resolution from Postgres config
-- Tool workflow suggestions, admin-authorization reporting, and provenance/exclusion visibility in `service_list_endpoints`
+- `edgar_full_text_search` filter forwarding and schema boundaries (required `q`, `from` cap, date formats)
+- Bulk download tools: read-only metadata mode without authorization, admin-gated download mode, path-traversal-safe `targetFilename` schema, and no archive bytes in responses
+- Tool workflow suggestions, admin-authorization reporting, and provenance visibility (zero remaining exclusions) in `service_list_endpoints`
 
 SEC EDGAR adapter tests in [tests/sec-edgar-client.test.js](tests/sec-edgar-client.test.js) cover:
 - CIK normalization, taxonomy/tag/unit/period validation, and submissions pagination page-name validation
 - Declared User-Agent requirement, contact-info validation, per-call override, and redaction
 - Documented URL construction for every implemented operation
-- Host allow-listing, credential-header stripping, and read-only method enforcement
+- Host allow-listing (including `efts.sec.gov`), credential-header stripping, and read-only method enforcement
 - Bounded retries with backoff and `Retry-After` on 429/5xx, retry-budget exhaustion, and timeout-to-504 mapping
 - Client-side fair-access throttling and the 10 req/s hard cap
+- Full-text search URL construction, parameter validation (query/forms/ciks/dates/`from`/`sort`/`dateRange`), and pre-dispatch rejection of malformed input
+- Bulk archive HEAD metadata (resumable `Content-Length`/`ETag`/`Last-Modified`), streamed downloads to a validated directory with SHA-256 digests, overwrite/`409` semantics, path-traversal rejection, unconfigured-directory errors, and byte-cap enforcement (declared and streamed) with partial-file cleanup
 
 Inventory tests in [tests/inventory.test.js](tests/inventory.test.js) cover:
-- Deterministic generation, committed-artifact drift detection, validation problems, 100% required-callable coverage, unique tool mappings, and explicit PENDING USER APPROVAL exclusions
+- Deterministic generation, committed-artifact drift detection, validation problems, 100% required-callable coverage with zero pending exclusions, unique tool mappings, efts provenance/uncertainty notes, and bulk-archive side-effect classification
 
 HTTP transport tests in [tests/http.integration.test.js](tests/http.integration.test.js) cover:
 - Unauthorized requests are rejected

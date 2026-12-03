@@ -34,7 +34,10 @@ function createServiceClientMock() {
     frames: [],
     tickers: 0,
     request: [],
-    lookup: []
+    lookup: [],
+    fullTextSearch: [],
+    bulkMetadata: [],
+    bulkDownload: []
   };
 
   const client = {
@@ -92,11 +95,52 @@ function createServiceClientMock() {
     },
     getBulkDataInfo() {
       return {
-        note: "PENDING USER APPROVAL",
+        note: "Out-of-band bulk archives; use the dedicated download helper tools (mode=metadata / mode=download).",
+        downloadDirConfigured: false,
         archives: [
-          { operationId: "downloadCompanyFactsBulk", url: "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip" },
-          { operationId: "downloadSubmissionsBulk", url: "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip" }
+          {
+            operationId: "downloadCompanyFactsBulk",
+            url: "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip",
+            tool: "edgar_bulk_companyfacts_download"
+          },
+          {
+            operationId: "downloadSubmissionsBulk",
+            url: "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip",
+            tool: "edgar_bulk_submissions_download"
+          }
         ]
+      };
+    },
+    async fullTextSearch(args) {
+      calls.fullTextSearch.push(args);
+      return {
+        status: 200,
+        url: "https://efts.sec.gov/LATEST/search-index",
+        data: { hits: { total: { value: 1, relation: "eq" }, hits: [{ _id: "0000320193-24-000123:aapl-20240928.htm" }] } }
+      };
+    },
+    async getBulkArchiveMetadata(args) {
+      calls.bulkMetadata.push(args);
+      return {
+        archive: args.archive,
+        url: `https://www.sec.gov/Archives/${args.archive}.zip`,
+        status: 200,
+        contentLength: "12884901888",
+        etag: '"abc123"',
+        lastModified: "Wed, 02 Dec 2026 06:00:00 GMT",
+        acceptRanges: "bytes",
+        resumableDownloadExample: "curl -C - ...",
+        diskSpaceWarning: "Multi-gigabyte nightly archive."
+      };
+    },
+    async downloadBulkArchive(args) {
+      calls.bulkDownload.push(args);
+      return {
+        archive: args.archive,
+        path: `/srv/edgar-bulk/${args.archive}.zip`,
+        bytesWritten: 42,
+        sha256: "deadbeef",
+        sideEffect: "local-disk-write"
       };
     },
     async request(payload) {
@@ -424,6 +468,9 @@ test("service_query_suggestion returns tool schemas and recommended flow", async
       "edgar_company_tickers_mf",
       "edgar_lookup_cik",
       "edgar_bulk_data_info",
+      "edgar_bulk_companyfacts_download",
+      "edgar_bulk_submissions_download",
+      "edgar_full_text_search",
       "edgar_user_agent_set",
       "edgar_user_agent_get",
       "edgar_user_agent_delete",
@@ -454,7 +501,7 @@ test("service_query_suggestion flags mutating configuration operations when admi
   }
 });
 
-test("service_list_endpoints exposes provenance and PENDING USER APPROVAL exclusions", async () => {
+test("service_list_endpoints exposes provenance with zero remaining exclusions", async () => {
   const restoreEnv = setEnv({ MCP_ADMIN_AUTH_KEY: "" });
 
   try {
@@ -462,7 +509,96 @@ test("service_list_endpoints exposes provenance and PENDING USER APPROVAL exclus
     const { payload } = await invokeTool(server, "service_list_endpoints");
     assert.equal(payload.ok, true);
     const excluded = payload.data.endpoints.filter((endpoint) => endpoint.status === "excluded-pending-approval");
-    assert.equal(excluded.length, 2);
+    assert.equal(excluded.length, 0, "both bulk-archive exclusions were user-approved and implemented");
+    assert.equal(payload.data.endpoints.filter((endpoint) => endpoint.status === "implemented").length, 10);
+    assert.ok(payload.data.endpoints.some((endpoint) => endpoint.operationId === "fullTextSearch"));
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("edgar_full_text_search forwards validated filters and stays read-only", async () => {
+  const restoreEnv = setEnv({ MCP_ADMIN_AUTH_KEY: "super-secret" });
+
+  try {
+    const { server, calls } = buildServer();
+
+    const search = await invokeTool(server, "edgar_full_text_search", {
+      q: "\"material weakness\"",
+      forms: ["10-K", "8-K"],
+      ciks: 320193,
+      startdt: "2024-01-01",
+      enddt: "2024-12-31",
+      from: 100,
+      sort: "desc"
+    });
+    assert.equal(search.payload.ok, true);
+    assert.equal(calls.fullTextSearch.length, 1);
+    assert.equal(calls.fullTextSearch[0].q, "\"material weakness\"");
+    assert.equal(calls.fullTextSearch[0].from, 100);
+    assert.equal(search.payload.data.data.hits.total.value, 1);
+
+    const schema = server._registeredTools.edgar_full_text_search.inputSchema;
+    assert.equal(schema.safeParse({}).success, false, "q is required");
+    assert.equal(schema.safeParse({ q: "ok", from: 10000 }).success, false, "from capped at 9900");
+    assert.equal(schema.safeParse({ q: "ok", startdt: "2024/01/01" }).success, false, "dates must be yyyy-mm-dd");
+    assert.equal(schema.safeParse({ q: "ok", dateRange: "2years" }).success, false);
+    assert.equal(schema.safeParse({ q: "ok", forms: "10-K", from: 0 }).success, true);
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("bulk download tools default to read-only metadata mode without admin authorization", async () => {
+  const restoreEnv = setEnv({ MCP_ADMIN_AUTH_KEY: "super-secret" });
+
+  try {
+    const { server, calls } = buildServer();
+
+    for (const [toolName, archive] of [
+      ["edgar_bulk_companyfacts_download", "companyfacts"],
+      ["edgar_bulk_submissions_download", "submissions"]
+    ]) {
+      const metadata = await invokeTool(server, toolName, {});
+      assert.equal(metadata.payload.ok, true, `${toolName} metadata mode must not require authorization`);
+      assert.equal(metadata.payload.data.archive, archive);
+      assert.equal(metadata.payload.data.contentLength, "12884901888");
+      assert.match(metadata.payload.data.resumableDownloadExample, /curl -C -/);
+    }
+    assert.equal(calls.bulkMetadata.length, 2);
+    assert.equal(calls.bulkDownload.length, 0, "metadata mode never writes to disk");
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("bulk download tools gate download mode behind admin authorization", async () => {
+  const restoreEnv = setEnv({ MCP_ADMIN_AUTH_KEY: "super-secret" });
+
+  try {
+    const { server, calls } = buildServer();
+
+    const unauthorized = await invokeTool(server, "edgar_bulk_companyfacts_download", { mode: "download" });
+    assert.equal(unauthorized.result.isError, true);
+    assert.equal(unauthorized.payload.status, 401);
+    assert.equal(calls.bulkDownload.length, 0, "unauthorized download mode must not reach the client");
+
+    const authorized = await invokeTool(server, "edgar_bulk_submissions_download", {
+      mode: "download",
+      overwrite: true,
+      authorizationKey: "super-secret"
+    });
+    assert.equal(authorized.payload.ok, true);
+    assert.equal(calls.bulkDownload.length, 1);
+    assert.equal(calls.bulkDownload[0].archive, "submissions");
+    assert.equal(calls.bulkDownload[0].overwrite, true);
+    assert.equal(authorized.payload.data.sideEffect, "local-disk-write");
+    assert.ok(!("data" in (authorized.payload.data.archiveBytes ?? {})), "archive bytes are never returned");
+
+    const schema = server._registeredTools.edgar_bulk_companyfacts_download.inputSchema;
+    assert.equal(schema.safeParse({ targetFilename: "../escape.zip" }).success, false);
+    assert.equal(schema.safeParse({ targetFilename: "nested/escape.zip" }).success, false);
+    assert.equal(schema.safeParse({ targetFilename: "companyfacts-2026-12-02.zip" }).success, true);
   } finally {
     restoreEnv();
   }
